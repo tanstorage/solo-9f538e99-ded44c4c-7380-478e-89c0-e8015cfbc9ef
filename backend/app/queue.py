@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import traceback
 import uuid
@@ -241,12 +242,38 @@ class GroupLedger:
 
         # CPU 密集计算放到线程，避免阻塞事件循环（状态轮询保持响应）
         segment_frames = [item.frames for item in record.items]
-        vectors = await asyncio.to_thread(
-            engine.embed_segments,
-            segment_frames,
-            self.settings.vector_dim,
-            self.settings.engine_seed,
-        )
-        record.vectors = [row.tolist() for row in vectors]
-        record.status = STATUS_SUCCEEDED
+        try:
+            vectors = await asyncio.to_thread(
+                engine.embed_segments,
+                segment_frames,
+                self.settings.vector_dim,
+                self.settings.engine_seed,
+            )
+            # 只有维度正确、各坐标均有限的向量才算成功。
+            # 引擎自身保证中间值溢出时仍返回有限向量；这里再做一次交付
+            # 闸门，防止任何异常结果被当成成功（也避免 inf/NaN 进 JSON）。
+            if vectors.shape[0] != len(record.items):
+                raise engine.NonFiniteVectorError(
+                    f"向量行数 {vectors.shape[0]} 与分组段数 {len(record.items)} 不一致"
+                )
+            engine.assert_deliverable_vectors(vectors, self.settings.vector_dim)
+            payload = [[float(x) for x in row] for row in vectors]
+            if not all(math.isfinite(x) for row in payload for x in row):
+                raise engine.NonFiniteVectorError("向量包含 NaN/Inf，不能作为成功结果交付")
+            record.vectors = payload
+            record.status = STATUS_SUCCEEDED
+        except engine.NonFiniteVectorError as exc:
+            # 无法产出可交付向量：保留失败原因，不写任何向量
+            record.status = STATUS_ERROR
+            record.error = {"code": "NON_FINITE_VECTOR", "message": str(exc)}
+        except ValueError as exc:
+            record.status = STATUS_ERROR
+            record.error = {"code": "INVALID_SEGMENT_INPUT", "message": str(exc)}
+        except Exception as exc:  # 计算异常同样按失败处理，不拖垮单槽 worker
+            record.status = STATUS_ERROR
+            record.error = {
+                "code": "ENGINE_ERROR",
+                "message": repr(exc),
+                "traceback": traceback.format_exc(limit=4),
+            }
         record.finished_at = time.time()

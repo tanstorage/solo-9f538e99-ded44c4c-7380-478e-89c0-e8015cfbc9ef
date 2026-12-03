@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Query
-from fastapi.responses import RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from .config import settings
 from .models import GroupListOut, GroupOut, GroupSubmitIn
@@ -43,6 +46,32 @@ app = FastAPI(
 @app.get("/", include_in_schema=False)
 async def root() -> RedirectResponse:
     return RedirectResponse(url="/docs")
+
+
+def _json_safe(value: Any) -> Any:
+    """把校验错误明细里的 NaN/±Inf 转成字符串，避免 422 因编码失败变成 500。"""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, BaseException):
+        return str(value)
+    if isinstance(value, (str, int, bool, type(None))):
+        return value
+    return str(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(status_code=422, content=_json_safe({"detail": exc.errors()}))
 
 
 @app.get("/health", tags=["meta"])

@@ -13,11 +13,13 @@
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import RedirectResponse, JSONResponse
 
 from .backend_client import BackendClient
 from .config import settings
@@ -61,6 +63,40 @@ app = FastAPI(
         "6. 用 **GET /api/backend/groups** 核查后端实际收到的分组、时间线与结果。"
     ),
 )
+
+
+def _json_safe(value: Any) -> Any:
+    """把响应体中的 NaN/±Inf 转换为字符串，保证 JSON 序列化不会 500。
+
+    正常成功响应不会走到这里（交付闸门已拒绝非有限向量）；该兜底只用于
+    *校验错误响应*：Pydantic 默认接受 JSON 里的 ``NaN``/``Infinity``，拒绝
+    时的错误明细会原样回显这些非法浮点值，Python 的 json 编码器无法处理。
+    """
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, BaseException):
+        # pydantic 的错误明细里可能直接带原始异常对象（如 ValueError）
+        return str(value)
+    if isinstance(value, (str, int, bool, type(None))):
+        return value
+    # 其他非 JSON 原生对象（例如 pydantic 内部类型）转成字符串兜底
+    return str(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request, exc: RequestValidationError
+) -> JSONResponse:
+    # 合法请求返回 422；错误明细里的非法浮点先转字符串，避免 422 变 500
+    return JSONResponse(status_code=422, content=_json_safe({"detail": exc.errors()}))
 
 
 @app.get("/", include_in_schema=False)

@@ -22,6 +22,8 @@
 | OOM 多段组按原序二等分拆组，子组排到同一单槽队尾 | `api/app/scheduler.py`：先连续提交左右子组（顺序入队），再并发等待 |
 | 成功片段不重算 | 拆组只覆盖未成功下标；每段在整批中至多属于一个 `succeeded` 组（自测断言） |
 | 向量与单段推理一致 | 同一引擎函数、按行同路径 matvec；自测黑盒比对 13 组向量 `max_abs_diff = 0` |
+| 有限大数/正负抵消不 500、不给错误向量 | `backend/app/engine.py` 缩放求值（定义不变）；大数返回有限向量，精确抵消返回全 0 |
+| 只交付维度正确、坐标有限的向量 | 后端 `queue.py` + 调度端 `scheduler.py` 双重闸门；失败保留 `NON_FINITE_VECTOR` 原因 |
 | 单段仍超限才标该段失败 | OOM 且组大小为 1 → 片段 `failed`（错误含 OOM 明细） |
 | 凭批号按原序查进度，算完即可取向量 | `GET /api/batches/{id}`（segments 按提交序，done 即带 `vector`） |
 | 查后端实际收到的分组和结果 | 后端 `GET /groups`（台账+时间线+向量）；API 代理 `GET /api/backend/groups` |
@@ -70,7 +72,7 @@ A 的 12 段最终全部成功；C 为 `partial_failed`（超长段 failed、短
 │       ├── queue.py            # 单槽 asyncio FIFO worker + 分组台账
 │       └── models.py
 ├── scripts/
-│   ├── selftest.py             # 端到端黑盒自测（58~60 项断言，含排队时序证明）
+│   ├── selftest.py             # 端到端黑盒自测（74 项断言，含排队时序与数值溢出场景）
 │   └── run_local.sh            # 无 Docker 时用本机 Python 直跑同一套服务
 ├── tests/test_engine.py        # 引擎单测（一致性/确定性/核算/校验）
 └── REPORT.md                   # 交付核对：已实现 / 已验证 / 待补事项
@@ -180,26 +182,48 @@ curl -s http://localhost:8001/health
 `submitted_at/started_at/finished_at/latency_s`、`status`、`vectors`（与 items 同序）、
 `error`（OOM 时含 `code=OUT_OF_MEMORY` 与核算明细）。
 
-## 向量算法与一致性说明
+## 向量算法、数值溢出与一致性说明
 
-`backend/app/engine.py` 的流程：
+`backend/app/engine.py` 的流程（**数学定义**）：
 
 1. 各段转 float64 `(T_i, D)`，校验非空、有限、D 一致；
 2. 零填充到 `T_max = max(T_i)` 得 `(G, T_max, D)`，构造合法帧 mask；
-3. masked mean 池化（补齐帧权重 0）→ `(G, D)`；
+3. masked mean 池化（补齐帧权重 0，只对**有效帧**求均值）→ `(G, D)`；
 4. 用 `np.random.default_rng(seed + D*7919 + V*104729)` 生成确定性缩放高斯
    投影矩阵 `W(D,V)`，逐行 `pooled @ W` → `tanh` → L2 归一化得 `(G, V)`。
 
-由于填充不参与池化、投影/归一化按行独立且与单段调用同一条 matvec 路径，
-**同一段在混批组中的向量与单独推理逐位一致**（本机 NumPy 2.4 实测
-`max_abs_diff = 0.0`；自测黑盒经 HTTP/JSON 比对同样为 0）。
+**数值溢出的处理（不改变上述定义，只改变求值方式）**：帧值本身有限
+（float64 ≤ ~1.8e308），但 T 帧同号大数相加、或均值与投影矩阵相乘时中间值
+可能溢出成 `inf`（进而 `tanh` 饱和成 ±1、`inf-inf` 变成 `NaN`，后者在 JSON
+响应里直接 500）；正负大数本应精确抵消时，溢出的中间值又会给出一个非零单位
+向量。修复方式：
+
+- 均值：按该片段的最大绝对值缩放后求和、除帧数再乘回（仍等于 `(Σx)/T`，
+  中间和恒有界）；最大绝对值为 0 时均值为 0；
+- 投影：按 `pooled` 的最大绝对值缩放后逐行 matvec；`s * z'` 超出 float64
+  范围时取 `tanh` 的极限 ±1，`z' == 0`（精确抵消）时结果为 0；
+- 归一化：tanh 输出恒在 `[-1, 1]`，范数不会溢出；零向量按 `_NORM_EPS` 得到
+  全 0 的有限向量；
+- 交付闸门：引擎与后端 `queue.py`、调度端 `scheduler.py` 都只把**维度正确、
+  各坐标均有限**的向量记为成功。后端无法产出时置 `error` 并保留原因
+  （`code=NON_FINITE_VECTOR`，附失败细节）；调度端对这类失败直接判该组片段
+  `failed`、不写向量，且**不会**把它当成“组太大”反复拆组；已交付的其他片段
+  不受影响，仍可凭原批号取回。
+
+均值按片段自身缩放、投影按片段自身行缩放，每段数值路径只取决于该段自己的
+帧，因此**同一段在混批组中的向量与单独推理一致**（一致时逐位为 0）。对普通
+量级输入，缩放只引入 ulp 级舍入：与修复前定义的结果 `max_abs_diff < 1e-15`
+（单测阈值 1e-12）。
 
 ## 自测
 
 `scripts/selftest.py` 是纯黑盒客户端（仅需 httpx），自适应后端上限构造场景，
 覆盖：文档/OpenAPI 约束、422/404、长短混批超限拆组全成功、另一批排队与队尾
 时序（时间戳 + 全局入队序号双重证明）、单段超限判失败、增量可取向量、
-成功片段不重算（调度记录与后端台账双重核对）、13 组单段一致性 + 确定性。
+成功片段不重算（调度记录与后端台账双重核对）、13 组单段一致性 + 确定性，
+以及**数值溢出场景**（float64 上限附近的有限帧混批 → 不 500、向量全有限、
+与单算一致；正负帧精确抵消 → 按定义得到全 0 向量）。最近一次实测
+`passed=74 failed=0`，详见 [REPORT.md](REPORT.md)。
 
 ```bash
 API_BASE=http://localhost:8000 python3 scripts/selftest.py

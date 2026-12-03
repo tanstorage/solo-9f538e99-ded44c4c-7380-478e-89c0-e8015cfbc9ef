@@ -53,6 +53,8 @@ class Batch:
     status: str = "queued"  # queued | processing | completed | partial_failed | failed
     dispatches: list[Dispatch] = field(default_factory=list)
     finished_at: float | None = None
+    #: 本批已交付向量的维度；首次成功时确定，后续成功向量必须与之一致
+    vector_dim: int | None = None
     _seq: int = 0
 
     def next_seq(self) -> int:

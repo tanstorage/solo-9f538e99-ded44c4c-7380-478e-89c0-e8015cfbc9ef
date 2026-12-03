@@ -55,6 +55,14 @@ def max_abs_diff(a: list[float], b: list[float]) -> float:
     return max(abs(float(x) - float(y)) for x, y in zip(a, b))
 
 
+def all_finite(vector: list[float] | None) -> bool:
+    return vector is not None and all(math.isfinite(float(x)) for x in vector)
+
+
+def is_zero(vector: list[float]) -> bool:
+    return all(float(x) == 0.0 for x in vector)
+
+
 def l2_norm(v: list[float]) -> float:
     return math.sqrt(sum(float(x) * float(x) for x in v))
 
@@ -188,6 +196,88 @@ def timeline(groups: list[dict[str, Any]]) -> None:
             f"items={g.get('group_size')} total={total} limit={limit} "
             f"lat={('-', f'{lat:.3f}s')[lat is not None]}"
         , flush=True)
+
+
+# ----------------------------- 数值溢出场景 ---------------------------------
+
+FMAX = float(sys.float_info.max)  # 1.7976931348623157e308（有限 float64）
+
+
+def run_numeric_scenarios(client: httpx.Client, limit: int, vector_dim: int) -> None:
+    """有限大数混批、正负抵消两类退化输入的黑盒验证。
+
+    断言：
+    * 批号正常进入终态，接口不返回 500；
+    * 所有成功向量维度正确、各坐标有限；
+    * 大数混批中每段向量与同段“单算”结果在容差内一致；
+    * 正负抵消段按定义得到全 0 向量，且与单算一致（不产生非零单位向量）；
+    * 失败片段凭批号能查到原因，同批其他片段照常可取向量。
+    """
+    log("开始数值溢出场景（大数混批 + 正负抵消）")
+    d = 3
+
+    # 段 0：同号大数，直接求和会 = inf -> NaN -> 500（修复前）
+    # 段 1/2/3：普通短段，与段 0 同组补齐，用来验证“普通片段不被拖累”
+    huge = [[FMAX, FMAX, 0.5], [FMAX, -FMAX, 0.25]]
+    normal_shorts = [make_frames(random.Random(7000 + i), 2 + i, d) for i in range(3)]
+    # 段 4：正负大数恰好抵消 -> 均值为 0
+    cancel = [[FMAX, 0.0, -FMAX], [-FMAX, 0.0, FMAX]]
+
+    frames = [huge] + normal_shorts + [cancel]
+    bid = post_batch(client, frames, "N-huge-mixed")
+    log(f"批 N = {bid}（大数 + 普通 + 抵消，共 {len(frames)} 段）")
+    batch = wait_terminal(client, bid, OVERALL_TIMEOUT)
+    log(f"N={batch['status']} done={batch['succeeded_count']} failed={batch['failed_count']}")
+
+    check("N 批进入终态（接口未因数值溢出返回 500）",
+          batch["status"] in ("completed", "partial_failed", "failed"),
+          f"status={batch['status']}")
+    check("N 批全部片段成功（大数组未整组失败）",
+          batch["succeeded_count"] == len(frames) and batch["failed_count"] == 0,
+          f"done={batch['succeeded_count']} failed={batch['failed_count']}")
+
+    all_ok = True
+    for i, seg in enumerate(batch["segments"]):
+        vec = seg.get("vector")
+        ok = (seg["status"] == "done" and all_finite(vec)
+              and len(vec) == vector_dim)
+        all_ok = all_ok and ok
+        check(f"N 段 #{i} 成功且向量 {vector_dim} 维、坐标全有限", ok,
+              f"status={seg['status']} dim={None if vec is None else len(vec)}")
+
+    if not all_ok:
+        log("N 存在未成功/非有限向量，跳过一致性比对")
+        return
+
+    cancel_vec = batch["segments"][4]["vector"]
+    check("正负抵消段得到全 0 向量（按定义均值为 0，而非非零向量）",
+          is_zero(cancel_vec), f"norm={l2_norm(cancel_vec):.3e}")
+
+    # 每段单独提交，验证混批 == 单算；大数段单段推理同样要有限
+    log("提交 5 个单段参考批做混批/单算一致性比对 ...")
+    refs: list[tuple[int, str]] = []
+    for i, fr in enumerate(frames):
+        rid = post_batch(client, [fr], f"N-REF{i}")
+        refs.append((i, rid))
+    worst = 0.0
+    for i, rid in refs:
+        ref_batch = wait_terminal(client, rid, OVERALL_TIMEOUT)
+        ref_seg = ref_batch["segments"][0]
+        mixed_vec = batch["segments"][i]["vector"]
+        if ref_seg["status"] != "done" or not all_finite(ref_seg.get("vector")):
+            check(f"N#{i} 单段推理成功且向量有限", False,
+                  f"status={ref_seg['status']} error={ref_seg['error']}")
+            continue
+        diff = max_abs_diff(mixed_vec, ref_seg["vector"])
+        worst = max(worst, diff)
+        check(f"N#{i} 混批向量 == 单段推理向量", diff <= VECTOR_TOL,
+              f"max_abs_diff={diff:.3e}")
+    log(f"N 混批/单算一致性 worst max abs diff = {worst:.3e}（容差 {VECTOR_TOL}）")
+
+    # 已交付向量照常可取：凭批号详情重新拿一次仍是同一组向量
+    again = get_batch(client, bid)
+    same = all(a["vector"] == b["vector"] for a, b in zip(again["segments"], batch["segments"]))
+    check("已交付向量凭批号再次查询可正常取回", same)
 
 
 # ----------------------------- 主流程 --------------------------------------
@@ -430,6 +520,12 @@ def main() -> int:
         det_diff = max_abs_diff(v_a0_ref, v_a0_dup)
         check("同一输入两次单段推理向量完全一致（确定性）", det_diff == 0.0, f"diff={det_diff:.3e}")
         log(f"向量一致性 worst max abs diff = {worst:.3e}（容差 {VECTOR_TOL}）")
+
+        # ---- 8. 数值溢出：有限大数混批 / 正负抵消 ---------------------------
+        # 用 float64 上限（~1.8e308）的有限帧值构造：
+        #  * 超额场景：帧本身有限，但求和/投影中间值会溢出；
+        #  * 抵消场景：正负帧恰好抵消，按定义均值为 0。
+        run_numeric_scenarios(client, limit, vector_dim)
 
     # ---- 汇总 -------------------------------------------------------------
     elapsed = time.time() - started

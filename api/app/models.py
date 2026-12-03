@@ -1,6 +1,7 @@
 """调度 API 的 Pydantic 模型与 OpenAPI 示例。"""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -40,6 +41,11 @@ class SegmentIn(BaseModel):
         for row in self.frames:
             if len(row) != dim:
                 raise ValueError("同一段内所有帧的特征维度必须一致")
+            for value in row:
+                # 帧值必须是有限浮点数：NaN/±Inf 无法参与数值稳定推理，
+                # 且非法浮点会让 JSON 响应无法序列化（Pydantic 默认接受它们）
+                if not math.isfinite(value):
+                    raise ValueError("帧特征不能包含 NaN/Inf，必须是有限浮点数")
         return self
 
 

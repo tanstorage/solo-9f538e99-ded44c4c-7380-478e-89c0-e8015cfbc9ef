@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -28,6 +29,38 @@ from .store import Batch, BatchStore, Dispatch
 logger = logging.getLogger("speech.scheduler")
 
 TERMINAL_BACKEND_STATUSES = {"succeeded", "oom", "error"}
+
+#: 无法交付的向量原因：NON_FINITE_VECTOR 不是“组太大”导致的，拆组不会改善。
+NON_RETRYABLE_CODES = {"NON_FINITE_VECTOR"}
+
+
+def _undeliverable_vector_reason(
+    vectors: list[Any], vector_dim: Any, expected_dim: int | None
+) -> str | None:
+    """返回向量不可交付的原因；可交付时返回 ``None``。
+
+    规则：每个向量都必须有维度正确（长度等于后端声明的 ``vector_dim``，
+    且 ``vector_dim`` 为正整数），各坐标均为有限浮点数（拒绝 NaN/±Inf/
+    非数值）；若本批已有交付维度（``expected_dim``，来自同批此前成功的
+    向量），还必须与之一致——保证同一批号下的向量维度始终统一。
+    """
+    if not vectors:
+        return "后端未返回任何向量"
+    if not isinstance(vector_dim, int) or isinstance(vector_dim, bool) or vector_dim <= 0:
+        return f"后端声明的向量维度无效 ({vector_dim!r})"
+    if expected_dim is not None and vector_dim != expected_dim:
+        return f"向量维度 {vector_dim} 与本批已交付维度 {expected_dim} 不符"
+    for idx, vector in enumerate(vectors):
+        if not isinstance(vector, (list, tuple)):
+            return f"第 {idx} 段向量不是数值数组"
+        if len(vector) != vector_dim:
+            return f"第 {idx} 段向量长度 {len(vector)} 与声明维度 {vector_dim} 不符"
+        for pos, value in enumerate(vector):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return f"第 {idx} 段向量第 {pos} 个坐标不是数值"
+            if not math.isfinite(float(value)):
+                return f"第 {idx} 段向量第 {pos} 个坐标不是有限值 ({value!r})"
+    return None
 
 
 class Scheduler:
@@ -139,7 +172,6 @@ class Scheduler:
         dispatch.limit = record.get("limit")
 
         if status == "succeeded":
-            dispatch.status = "succeeded"
             vectors = record.get("vectors") or []
             vector_dim = record.get("vector_dim")
             # 后端返回的 vectors 与提交 items（即 indices 顺序）逐一对齐
@@ -148,21 +180,35 @@ class Scheduler:
                     f"group {dispatch.group_id} vector count {len(vectors)} "
                     f"!= segment count {len(dispatch.indices)}"
                 )
-            for idx, vector in zip(dispatch.indices, vectors):
-                seg = batch.segments[idx]
-                seg.status = "done"
-                seg.vector = list(vector)
-                seg.vector_dim = vector_dim
-                seg.error = None
-                seg.succeeded_group_id = dispatch.group_id
-            logger.info(
-                "batch %s group %s succeeded for indices=%s frames=%s",
-                batch.batch_id, dispatch.group_id, dispatch.indices,
-                dispatch.padded_total_frames,
-            )
-            return
-
-        error = record.get("error") or {"code": "BACKEND_ERROR", "message": f"status={status}"}
+            # 只把维度正确、各坐标均有限的向量记为成功；否则按失败处理，
+            # 保留失败原因，避免 inf/NaN 或维度不符的向量进入交付。
+            reason = _undeliverable_vector_reason(vectors, vector_dim, batch.vector_dim)
+            if reason is None:
+                dispatch.status = "succeeded"
+                batch.vector_dim = vector_dim
+                for idx, vector in zip(dispatch.indices, vectors):
+                    seg = batch.segments[idx]
+                    seg.status = "done"
+                    seg.vector = [float(x) for x in vector]
+                    seg.vector_dim = vector_dim
+                    seg.error = None
+                    seg.succeeded_group_id = dispatch.group_id
+                logger.info(
+                    "batch %s group %s succeeded for indices=%s frames=%s",
+                    batch.batch_id, dispatch.group_id, dispatch.indices,
+                    dispatch.padded_total_frames,
+                )
+                return
+            status = "error"
+            error = {
+                "code": "NON_FINITE_VECTOR",
+                "message": f"组 {dispatch.group_id} 的向量不可交付：{reason}",
+                "detail": reason,
+            }
+        else:
+            error = record.get("error") or {
+                "code": "BACKEND_ERROR", "message": f"status={status}"
+            }
         dispatch.error = error
 
         if status == "oom":
@@ -187,6 +233,19 @@ class Scheduler:
             code = error.get("code", status.upper())
             message = error.get("message", str(error))
             seg.error = f"{code}: {message}"
+            return
+
+        # 不可恢复的失败（例如向量不可交付）：拆组不会改善，整组片段直接失败，
+        # 仍记录失败原因，不影响同批已交付的向量。
+        if error.get("code") in NON_RETRYABLE_CODES:
+            code = error.get("code", status.upper())
+            message = error.get("message", str(error))
+            for idx in dispatch.indices:
+                seg = batch.segments[idx]
+                if seg.status == "done":
+                    continue
+                seg.status = "failed"
+                seg.error = f"{code}: {message}"
             return
 
         # 多段组失败：按原序二等分拆成两个子组。
